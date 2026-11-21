@@ -108,6 +108,9 @@ th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: upp
 .err { color: var(--bad); font-size: 12px; }
 .upload { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .upload button { padding: 6px 10px; font-size: 13px; }
+.rules { margin: 12px 0; padding-left: 18px; line-height: 1.7; }
+.row-insufficient td { background: #fcfaff; }
+.row-ok td { background: #fbfefc; }
 .flashes { margin-bottom: 16px; display: grid; gap: 8px; }
 .flash {
   padding: 10px 12px;

@@ -17,6 +17,8 @@ import threading
 from dataclasses import dataclass
 from typing import Iterable, Sequence
 
+from .backtest import BacktestRow, StationObservation, compute_backtest
+
 
 PAGE_SIZE = 20
 MAX_SPAN_DAYS = 31
@@ -181,7 +183,35 @@ CREATE TABLE IF NOT EXISTS events (
     FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
 );
 CREATE INDEX IF NOT EXISTS idx_events_day ON events(run_id, day);
+CREATE TABLE IF NOT EXISTS station_obs (
+    run_id INTEGER NOT NULL,
+    station TEXT NOT NULL,
+    day TEXT NOT NULL,
+    event_id TEXT NOT NULL,
+    magnitude REAL NOT NULL,
+    PRIMARY KEY (run_id, station, day, event_id),
+    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_station_obs_day ON station_obs(run_id, day);
+CREATE TABLE IF NOT EXISTS backtest_results (
+    run_id INTEGER NOT NULL,
+    station TEXT NOT NULL,
+    day TEXT NOT NULL,
+    pair_count INTEGER NOT NULL,
+    reference_count INTEGER NOT NULL,
+    bias REAL,
+    mae_before REAL,
+    mae_after REAL,
+    sufficient INTEGER NOT NULL,
+    PRIMARY KEY (run_id, station, day),
+    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_backtest_day ON backtest_results(run_id, day);
 """
+
+
+class StaleTableError(Exception):
+    """The back-test was computed against an older set of completed days."""
 
 STATUS_PENDING = "pending"
 STATUS_COMPLETE = "complete"   # day is fully archived
@@ -313,6 +343,9 @@ class Store:
 
         The write is transactional: any conflict (for example the same event ID
         showing up on two days) rolls the range back so no day is half-recorded.
+        Back-test results derived from completed days are refreshed in the same
+        transaction, so events, progress and results always become visible
+        together.
         """
         with self._lock, self.connect() as conn:
             try:
@@ -329,6 +362,7 @@ class Store:
                         except sqlite3.IntegrityError as exc:
                             raise ValueError(f"事件编号冲突: {e.event_id}") from exc
                     self._mark(conn, run_id, day, STATUS_COMPLETE)
+                self._recompute_backtest(conn, run_id)
             except Exception:
                 conn.rollback()
                 raise
@@ -404,6 +438,7 @@ class Store:
                 verify(existing)
             self._replace(conn, run_id, day, events, "csv")
             self._mark(conn, run_id, day, STATUS_COMPLETE)
+            self._recompute_backtest(conn, run_id)
             conn.commit()
 
     def is_ready(self, run_id: int) -> bool:
@@ -416,3 +451,186 @@ class Store:
                 "SELECT COUNT(*) FROM day_status WHERE run_id=?", (run_id,)
             ).fetchone()[0]
             return total > 0 and bad == 0
+
+    # -- station observations / back-test -----------------------------
+
+    @staticmethod
+    def _completed_signature(conn: sqlite3.Connection, run_id: int) -> tuple:
+        """Fingerprint of the completed-day set that feeds the back-test.
+
+        A table swap computed off-lock can only commit if the days that were
+        already fully checked have not moved in the meantime.
+        """
+        rows = conn.execute(
+            "SELECT day, event_count FROM day_status "
+            "WHERE run_id=? AND status=? ORDER BY day",
+            (run_id, STATUS_COMPLETE),
+        ).fetchall()
+        return tuple((row["day"], row["event_count"]) for row in rows)
+
+    def completed_signature(self, run_id: int) -> tuple:
+        with self.connect() as conn:
+            return self._completed_signature(conn, run_id)
+
+    @staticmethod
+    def _station_observations(
+        conn: sqlite3.Connection, run_id: int
+    ) -> list[StationObservation]:
+        return [
+            StationObservation(
+                station=row["station"],
+                day=row["day"],
+                event_id=row["event_id"],
+                magnitude=row["magnitude"],
+            )
+            for row in conn.execute(
+                "SELECT station, day, event_id, magnitude FROM station_obs "
+                "WHERE run_id=? ORDER BY station, day, event_id",
+                (run_id,),
+            )
+        ]
+
+    @staticmethod
+    def _completed_catalog(
+        conn: sqlite3.Connection, run_id: int
+    ) -> list[tuple[str, str, float]]:
+        return [
+            (row["day"], row["event_id"], row["magnitude"])
+            for row in conn.execute(
+                "SELECT e.day, e.event_id, e.magnitude FROM events e "
+                "JOIN day_status d ON d.run_id=e.run_id AND d.day=e.day "
+                "WHERE e.run_id=? AND d.status=? "
+                "ORDER BY e.day, e.event_id",
+                (run_id, STATUS_COMPLETE),
+            )
+        ]
+
+    @classmethod
+    def _recompute_backtest(cls, conn: sqlite3.Connection, run_id: int) -> None:
+        """Refresh back-test rows inside the caller's open transaction.
+
+        Only events of completed days participate, so the result always matches
+        the progress row visible in the same commit.
+        """
+        rows = compute_backtest(
+            cls._station_observations(conn, run_id),
+            cls._completed_catalog(conn, run_id),
+        )
+        conn.execute("DELETE FROM backtest_results WHERE run_id=?", (run_id,))
+        conn.executemany(
+            "INSERT INTO backtest_results(run_id, station, day, pair_count, "
+            "reference_count, bias, mae_before, mae_after, sufficient) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            [
+                (
+                    run_id,
+                    row.station,
+                    row.day,
+                    row.pair_count,
+                    row.reference_count,
+                    row.bias,
+                    row.mae_before,
+                    row.mae_after,
+                    1 if row.sufficient else 0,
+                )
+                for row in rows
+            ],
+        )
+
+    def preview_backtest(
+        self, run_id: int, observations: Sequence[StationObservation]
+    ) -> list[BacktestRow]:
+        """Compute back-test rows without writing, while a swap is in flight."""
+        with self.connect() as conn:
+            return compute_backtest(observations, self._completed_catalog(conn, run_id))
+
+    def activate_station_table(
+        self,
+        run_id: int,
+        observations: Sequence[StationObservation],
+        expected_signature: tuple,
+        precomputed: Sequence[BacktestRow] = (),
+    ) -> None:
+        """Replace the whole station table and its back-test results atomically.
+
+        The heavy computation is allowed to run without the store lock so that
+        collection and backfills can still land; at commit time the completed
+        days must match ``expected_signature``.  Days completed *before* the
+        swap are therefore always covered by the freshly activated results --
+        if the signature moved, the whole swap rolls back.
+        """
+        with self._lock, self.connect() as conn:
+            try:
+                if self._completed_signature(conn, run_id) != expected_signature:
+                    raise StaleTableError(
+                        "换表计算期间有日期完成了查全，本次换表未生效，请重新上传"
+                    )
+                conn.execute(
+                    "DELETE FROM station_obs WHERE run_id=?", (run_id,)
+                )
+                conn.executemany(
+                    "INSERT INTO station_obs(run_id, station, day, event_id, magnitude) "
+                    "VALUES (?,?,?,?,?)",
+                    [
+                        (
+                            run_id,
+                            obs.station,
+                            obs.day,
+                            obs.event_id,
+                            obs.magnitude,
+                        )
+                        for obs in observations
+                    ],
+                )
+                if precomputed:
+                    conn.execute(
+                        "DELETE FROM backtest_results WHERE run_id=?", (run_id,)
+                    )
+                    conn.executemany(
+                        "INSERT INTO backtest_results(run_id, station, day, pair_count, "
+                        "reference_count, bias, mae_before, mae_after, sufficient) "
+                        "VALUES (?,?,?,?,?,?,?,?,?)",
+                        [
+                            (
+                                run_id,
+                                row.station,
+                                row.day,
+                                row.pair_count,
+                                row.reference_count,
+                                row.bias,
+                                row.mae_before,
+                                row.mae_after,
+                                1 if row.sufficient else 0,
+                            )
+                            for row in precomputed
+                        ],
+                    )
+                else:
+                    self._recompute_backtest(conn, run_id)
+            except Exception:
+                conn.rollback()
+                raise
+            conn.commit()
+
+    def station_observations(self, run_id: int) -> list[sqlite3.Row]:
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT * FROM station_obs WHERE run_id=? "
+                "ORDER BY station, day, event_id",
+                (run_id,),
+            ).fetchall()
+
+    def backtest_results(self, run_id: int) -> list[sqlite3.Row]:
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT * FROM backtest_results WHERE run_id=? "
+                "ORDER BY station, day",
+                (run_id,),
+            ).fetchall()
+
+    def station_count(self, run_id: int) -> int:
+        with self.connect() as conn:
+            return conn.execute(
+                "SELECT COUNT(DISTINCT station) FROM station_obs WHERE run_id=?",
+                (run_id,),
+            ).fetchone()[0]

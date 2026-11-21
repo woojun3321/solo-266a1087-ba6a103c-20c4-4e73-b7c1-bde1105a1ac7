@@ -36,6 +36,60 @@
 </section>
 
 <section class="card">
+  <div class="spread">
+    <div>
+      <h2>台站震级校正回测</h2>
+      <p class="muted">用历史目录检验台站的震级校正值能否用于其他日期：整份替换台站观测表，逐站逐日做留一交叉验证。</p>
+    </div>
+    <form method="post" enctype="multipart/form-data"
+          action="{{ url_for('upload_station_table', run_id=run['id']) }}"
+          class="upload">
+      <input type="file" name="csv" accept=".csv,text/csv" required>
+      <button type="submit">上传台站观测 CSV</button>
+    </form>
+  </div>
+  <ul class="muted rules">
+    <li>每行四列：<b>台站</b>、任务内的 <b>UTC 日</b>、<b>事件编号</b>、与目录<b>同标度的震级</b>；同站同日同号只能填一次。</li>
+    <li>仅按已查全日的当天事件编号配对；每站逐日留出当天配对，用其余日期的配对（台站震级 − 目录震级）取中位数估计偏差。</li>
+    <li>其余日期不足 3 个配对时标为“样本不足”；否则列出当天校正前后的平均绝对误差。</li>
+    <li>换表为整份替换，校验或写入出错时本次操作的变更全部不生效；计算期间采集与补档仍可正常入库。</li>
+  </ul>
+
+  {% if backtest %}
+  <p class="muted">当前台站数：{{ station_count }} · 回测结果 {{ backtest | length }} 行（按台站、UTC 日排序）</p>
+  <table>
+    <thead>
+      <tr>
+        <th>台站</th><th>UTC 日</th><th>当天配对</th><th>其余日配对</th>
+        <th>估计偏差（中位数）</th><th>校正前 MAE</th><th>校正后 MAE</th><th>结论</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for row in backtest %}
+      <tr class="row-{{ 'ok' if row['sufficient'] else 'insufficient' }}">
+        <td>{{ row['station'] }}</td>
+        <td>{{ row['day'] }}</td>
+        <td>{{ row['pair_count'] }}</td>
+        <td>{{ row['reference_count'] }}</td>
+        {% if row['sufficient'] %}
+        <td>{{ '%+.3f' | format(row['bias']) }}</td>
+        <td>{{ '%.3f' | format(row['mae_before']) }}</td>
+        <td>{{ '%.3f' | format(row['mae_after']) }}</td>
+        <td><span class="badge badge-complete">样本充足</span></td>
+        {% else %}
+        <td colspan="3" class="muted">其余日期配对不足 3 个，无法估计偏差</td>
+        <td><span class="badge badge-blocked">样本不足</span></td>
+        {% endif %}
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="muted">尚未生成回测结果：上传台站观测 CSV 后，结果会保存在这里供随时查看。</p>
+  {% endif %}
+</section>
+
+<section class="card">
   <h2>逐日进度</h2>
   <table class="days">
     <thead>

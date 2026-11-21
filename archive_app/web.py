@@ -23,12 +23,14 @@ from .catalog import (
     STATUS_COMPLETE,
     STATUS_FAILED,
     STATUS_PENDING,
+    StaleTableError,
     Store,
     parse_day,
     source_from_env,
 )
 from .collector import collect
 from .csv_import import CsvValidationError, parse_csv, verify_includes_collected
+from .station_csv import parse_station_csv
 
 STATUS_LABELS = {
     STATUS_PENDING: "待查询",
@@ -114,7 +116,60 @@ def create_app(
             labels=STATUS_LABELS,
             ready=st.is_ready(run_id),
             events=st.events(run_id),
+            backtest=st.backtest_results(run_id),
+            station_count=st.station_count(run_id),
         )
+
+    @app.post("/runs/<int:run_id>/station-table")
+    def upload_station_table(run_id: int):
+        """Replace the run's station observations and refresh the back-test.
+
+        Parsing and the back-test math run without the work lock so collection
+        and day backfills can still land while the swap computes.  The final
+        swap is one transaction: any error (bad CSV, stale completed-day set,
+        write failure) leaves every existing row and result untouched.
+        """
+        st: Store = current_store()
+        run = st.get_run(run_id)
+        if run is None:
+            abort(404)
+
+        upload = request.files.get("csv")
+        if upload is None or not upload.filename:
+            flash("请选择台站观测 CSV 文件", "error")
+            return redirect(url_for("run_detail", run_id=run_id))
+
+        try:
+            parsed = parse_station_csv(
+                upload.read(), run["start_date"], run["end_date"]
+            )
+        except CsvValidationError as exc:
+            flash("台站观测表校验失败，本次操作未生效：" + "；".join(exc.errors), "error")
+            return redirect(url_for("run_detail", run_id=run_id))
+
+        signature = st.completed_signature(run_id)
+        try:
+            # Deliberately lock-free: while this runs, other requests may still
+            # collect or backfill days.  The signature check at commit time
+            # guarantees the activated results match the archived catalog.
+            precomputed = st.preview_backtest(run_id, parsed.observations)
+            st.activate_station_table(
+                run_id, parsed.observations, signature, precomputed=precomputed
+            )
+        except StaleTableError as exc:
+            flash(str(exc), "error")
+            return redirect(url_for("run_detail", run_id=run_id))
+        except Exception as exc:  # any failure must not leave a partial swap
+            flash(f"台站观测表写入失败，本次操作未生效：{exc}", "error")
+            return redirect(url_for("run_detail", run_id=run_id))
+
+        sufficient = sum(1 for row in precomputed if row.sufficient)
+        flash(
+            f"台站观测表已整份替换：{len(parsed.observations)} 条观测，"
+            f"回测结果 {len(precomputed)} 行（样本充足 {sufficient} 行）",
+            "info",
+        )
+        return redirect(url_for("run_detail", run_id=run_id))
 
     @app.post("/runs/<int:run_id>/collect")
     def run_collect(run_id: int):

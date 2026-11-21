@@ -2,6 +2,8 @@ import datetime as dt
 import io
 import json
 
+import pytest
+
 from archive_app import create_app
 from archive_app.catalog import (
     MAX_SPAN_DAYS,
@@ -11,10 +13,17 @@ from archive_app.catalog import (
     STATUS_PENDING,
     Event,
     MockCatalogSource,
+    StaleTableError,
     Store,
 )
 from archive_app.collector import collect, contiguous_segments
 from archive_app.csv_import import CsvValidationError, parse_csv, verify_includes_collected
+from archive_app.backtest import (
+    MIN_REFERENCE_PAIRS,
+    StationObservation,
+    compute_backtest,
+)
+from archive_app.station_csv import parse_station_csv
 
 
 def write_catalog(tmp_path, events):
@@ -308,3 +317,492 @@ def test_web_events_listing_shows_required_fields(tmp_path):
     assert "Z1" in page
     assert "2024-01-01 03:04:00" in page
     assert "2.5" in page
+
+
+# ---------------------------------------------------------------------------
+# Back-test pure logic
+# ---------------------------------------------------------------------------
+
+
+def obs(station, day, event_id, magnitude):
+    return StationObservation(station=station, day=day, event_id=event_id, magnitude=magnitude)
+
+
+def test_backtest_leave_one_day_out_bias_and_mae():
+    # Catalog magnitude is always 3.0; S1 reports catalog + 0.4 on day 1 and
+    # catalog + 0.6 on the other three days.  Holding any one of those three
+    # out leaves residuals of [0.4, 0.6, 0.6, 0.6] -> median 0.6.
+    catalog = [
+        (f"2024-01-0{d}", f"E{d}{k}", 3.0)
+        for d in range(1, 5)
+        for k in range(2)
+    ]
+    observations = []
+    for d in range(1, 5):
+        bias = 0.4 if d == 1 else 0.6
+        for k in range(2):
+            observations.append(obs("S1", f"2024-01-0{d}", f"E{d}{k}", 3.0 + bias))
+    rows = compute_backtest(observations, catalog)
+    assert len(rows) == 4
+    by_day = {row.day: row for row in rows}
+    for day in ("2024-01-02", "2024-01-03", "2024-01-04"):
+        row = by_day[day]
+        assert row.sufficient
+        assert row.pair_count == 2
+        assert row.reference_count == 6
+        assert row.bias == pytest.approx(0.6)
+        assert row.mae_before == pytest.approx(0.6)
+        assert row.mae_after == pytest.approx(0.0)
+    held = by_day["2024-01-01"]
+    assert held.sufficient
+    assert held.bias == pytest.approx(0.6)  # median of the other days
+    assert held.mae_before == pytest.approx(0.4)
+    assert held.mae_after == pytest.approx(0.2)  # |0.4 - 0.6|
+
+
+def test_backtest_flags_insufficient_samples_below_three_pairs():
+    catalog = [
+        ("2024-01-01", "E10", 3.0),
+        ("2024-01-02", "E20", 3.0),
+        ("2024-01-03", "E30", 3.0),
+    ]
+    # Two pairs on day 1, one on day 2 -> each row sees fewer than three
+    # reference pairs, even though the station has three pairs in total.
+    observations = [
+        obs("S2", "2024-01-01", "E10", 3.5),
+        obs("S2", "2024-01-01", "E11", 3.5),
+        obs("S2", "2024-01-02", "E20", 3.5),
+    ]
+    catalog = [
+        ("2024-01-01", "E10", 3.0),
+        ("2024-01-01", "E11", 3.0),
+        ("2024-01-02", "E20", 3.0),
+        ("2024-01-03", "E30", 3.0),
+    ]
+    rows = compute_backtest(observations, catalog)
+    assert {row.day: row.sufficient for row in rows} == {
+        "2024-01-01": False,
+        "2024-01-02": False,
+    }
+    assert all(row.bias is None and row.mae_before is None for row in rows)
+    assert MIN_REFERENCE_PAIRS == 3
+
+
+def test_backtest_only_pairs_completed_days_and_known_events():
+    catalog = [
+        ("2024-01-01", "E10", 3.0),
+        ("2024-01-02", "E20", 3.0),
+    ]
+    observations = [
+        obs("S1", "2024-01-01", "E10", 3.5),
+        obs("S1", "2024-01-01", "GHOST", 9.9),   # unknown event id -> unmatched
+        obs("S1", "2024-01-03", "E30", 3.5),     # day not in completed catalog
+    ]
+    rows = compute_backtest(observations, catalog)
+    assert len(rows) == 1
+    assert rows[0].day == "2024-01-01"
+    assert rows[0].pair_count == 1
+    assert rows[0].reference_count == 0
+    assert rows[0].sufficient is False
+
+
+def test_backtest_runs_per_station_independently():
+    catalog = [
+        (f"2024-01-0{d}", f"E{d}0", 3.0) for d in range(1, 5)
+    ]
+    observations = []
+    for d in range(1, 5):
+        observations.append(obs("A", f"2024-01-0{d}", f"E{d}0", 3.1))
+        observations.append(obs("B", f"2024-01-0{d}", f"E{d}0", 4.0))
+    rows = compute_backtest(observations, catalog)
+    assert {row.station for row in rows} == {"A", "B"}
+    by_station = {row.station: row for row in rows if row.day == "2024-01-01"}
+    assert by_station["A"].bias == pytest.approx(0.1)
+    assert by_station["B"].bias == pytest.approx(1.0)
+
+
+# ---------------------------------------------------------------------------
+# Station CSV parsing
+# ---------------------------------------------------------------------------
+
+
+def test_station_csv_header_and_positional_parsing(tmp_path):
+    data = (
+        "station,day,event_id,magnitude\n"
+        "STA01,2024-02-01,E1,3.4\n"
+        "STA01,2024-02-02,E2,1.2\n"
+    ).encode()
+    parsed = parse_station_csv(data, "2024-02-01", "2024-02-03")
+    assert [(o.station, o.day, o.event_id, o.magnitude) for o in parsed.observations] == [
+        ("STA01", "2024-02-01", "E1", 3.4),
+        ("STA01", "2024-02-02", "E2", 1.2),
+    ]
+    positional = parse_station_csv(
+        "STA02,2024-02-01,E9,2.0\n".encode(), "2024-02-01", "2024-02-01"
+    )
+    assert positional.observations[0].station == "STA02"
+
+
+def test_station_csv_rejects_duplicates_range_and_bad_values():
+    data = (
+        "station,day,event_id,magnitude\n"
+        "S1,2024-02-01,E1,3.4\n"
+        "S1,2024-02-01,E1,3.5\n"
+        "S1,2024-02-04,E2,1.0\n"
+        "S1,2024-02-01,E3,bad\n"
+        ",2024-02-01,E4,1.0\n"
+    ).encode()
+    try:
+        parse_station_csv(data, "2024-02-01", "2024-02-03")
+    except CsvValidationError as exc:
+        text = " ".join(exc.errors)
+        assert "重复填报" in text
+        assert "超出任务范围" in text
+        assert "震级无效" in text
+        assert "台站为空" in text
+    else:  # pragma: no cover
+        raise AssertionError("expected validation failure")
+
+
+def test_station_csv_rejects_empty_and_unknown_header():
+    try:
+        parse_station_csv(b"", "2024-02-01", "2024-02-01")
+    except CsvValidationError as exc:
+        assert "为空" in exc.errors[0]
+    else:  # pragma: no cover
+        raise AssertionError("expected failure")
+    try:
+        parse_station_csv(
+            "station,day,event_id,magnitude\n".encode(),
+            "2024-02-01",
+            "2024-02-01",
+        )
+    except CsvValidationError as exc:
+        assert "数据行" in exc.errors[0]
+    else:  # pragma: no cover
+        raise AssertionError("expected failure")
+    try:
+        parse_station_csv(
+            "a,b,c,d\nS,2024-02-01,E,1\n".encode(),
+            "2024-02-01",
+            "2024-02-01",
+        )
+    except CsvValidationError as exc:
+        assert "表头" in exc.errors[0]
+    else:  # pragma: no cover
+        raise AssertionError("expected failure")
+
+
+# ---------------------------------------------------------------------------
+# Store integration: swap, recompute and atomicity
+# ---------------------------------------------------------------------------
+
+
+def completed_catalog(store, run_id):
+    return [
+        (r["day"], r["event_id"], r["magnitude"])
+        for r in store.events(run_id)
+    ]
+
+
+def test_store_swap_persists_results_and_later_completion_refreshes_them(tmp_path):
+    path = write_catalog(
+        tmp_path,
+        [ev(f"E{d}0", f"2024-01-0{d}") for d in range(1, 5)],
+    )
+    store = make_store(tmp_path)
+    run = store.create_run(dt.date(2024, 1, 1), dt.date(2024, 1, 4))
+    collect(store, MockCatalogSource(path), run)
+
+    observations = [
+        obs("S1", f"2024-01-0{d}", f"E{d}0", 3.5) for d in range(1, 5)
+    ]
+    signature = store.completed_signature(run)
+    precomputed = store.preview_backtest(run, observations)
+    store.activate_station_table(run, observations, signature, precomputed=precomputed)
+
+    assert len(store.station_observations(run)) == 4
+    results = store.backtest_results(run)
+    assert len(results) == 4
+    assert all(r["sufficient"] == 1 and abs(r["bias"] - 0.5) < 1e-9 for r in results)
+
+    # A second, smaller table replaces the first one wholesale.
+    smaller = [obs("S9", "2024-01-01", "E10", 3.2)]
+    store.activate_station_table(run, smaller, store.completed_signature(run))
+    assert [r["station"] for r in store.station_observations(run)] == ["S9"]
+    assert {r["station"] for r in store.backtest_results(run)} == {"S9"}
+
+
+def test_store_rejects_stale_swap_without_touching_data(tmp_path):
+    path = write_catalog(tmp_path, [ev("E10", "2024-01-01"), ev("E20", "2024-01-02")])
+    store = make_store(tmp_path)
+    run = store.create_run(dt.date(2024, 1, 1), dt.date(2024, 1, 2))
+    collect(store, MockCatalogSource(path), run)
+    observations = [obs("S1", "2024-01-01", "E10", 3.5)]
+    store.activate_station_table(
+        run, observations, store.completed_signature(run)
+    )
+
+    stale = tuple()  # as if completion had moved since the snapshot
+    try:
+        store.activate_station_table(run, [obs("S8", "2024-01-02", "E20", 3.1)], stale)
+    except StaleTableError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("stale swap must be rejected")
+
+    # Old table and results remain in place.
+    assert [r["station"] for r in store.station_observations(run)] == ["S1"]
+    assert [r["station"] for r in store.backtest_results(run)] == ["S1"]
+
+
+def test_collect_and_backfill_recompute_backtest_in_same_transaction(tmp_path):
+    # 23 events on day 2 -> blocked; day 1 collects normally.
+    events = [ev("A1", "2024-01-01")]
+    events += [ev(f"X{i:02d}", "2024-01-02", i % 24, i) for i in range(23)]
+    path = write_catalog(tmp_path, events)
+    store = make_store(tmp_path)
+    run = store.create_run(dt.date(2024, 1, 1), dt.date(2024, 1, 2))
+    collect(store, MockCatalogSource(path), run)
+
+    # Upload a table before the blocked day is resolved: only day-1 pairs can
+    # form and they are all insufficient.  Day-2 rows are stored but cannot be
+    # paired yet because the day is not fully checked.
+    observations = [obs("S1", "2024-01-01", "A1", 3.5)]
+    observations += [
+        obs("S1", "2024-01-02", f"X{i:02d}", 3.5) for i in range(23)
+    ]
+    store.activate_station_table(run, observations, store.completed_signature(run))
+    initial = store.backtest_results(run)
+    assert len(initial) == 1 and initial[0]["day"] == "2024-01-01"
+    assert initial[0]["sufficient"] == 0
+
+    # Backfill day 2; its completion transaction must refresh the results so
+    # both days appear, and every stored row stays consistent on failure.
+    rows = "event_id,utc_time,magnitude\n"
+    for i in range(23):
+        rows += f"X{i:02d},2024-01-02T{i % 24:02d}:{i:02d}:00Z,3.0\n"
+    parsed_csv = parse_csv(rows.encode(), "2024-01-02")
+    store.backfill_day(
+        run,
+        "2024-01-02",
+        parsed_csv.events,
+        verify=lambda existing: verify_includes_collected(parsed_csv, existing),
+    )
+    results = {r["day"]: r for r in store.backtest_results(run)}
+    assert set(results) == {"2024-01-01", "2024-01-02"}
+    # Day 2's 23 pairs are held out; day 1 supplies one reference pair, so the
+    # day-2 row stays insufficient; day 1 gets all 23 other-day pairs.
+    assert results["2024-01-02"]["pair_count"] == 23
+    assert results["2024-01-02"]["reference_count"] == 1
+    assert results["2024-01-02"]["sufficient"] == 0
+    assert results["2024-01-01"]["pair_count"] == 1
+    assert results["2024-01-01"]["reference_count"] == 23
+    assert results["2024-01-01"]["sufficient"] == 1
+    assert results["2024-01-01"]["bias"] == pytest.approx(0.5)
+    assert results["2024-01-01"]["mae_after"] == pytest.approx(0.0)
+
+
+def test_backfill_failure_rolls_back_progress_and_results(tmp_path):
+    events = [ev(f"X{i:02d}", "2024-01-01", i % 24, i) for i in range(22)]
+    path = write_catalog(tmp_path, events)
+    store = make_store(tmp_path)
+    run = store.create_run(dt.date(2024, 1, 1), dt.date(2024, 1, 1))
+    collect(store, MockCatalogSource(path), run)
+    store.activate_station_table(
+        run,
+        [obs("S1", "2024-01-01", "X00", 3.5)],
+        store.completed_signature(run),
+    )
+    results_before = [dict(r) for r in store.backtest_results(run)]
+    events_before = [dict(r) for r in store.events(run)]
+
+    bad = parse_csv(
+        b"event_id,utc_time,magnitude\nX00,2024-01-01T00:00:00Z,3.0\n",
+        "2024-01-01",
+    )
+    try:
+        store.backfill_day(
+            run,
+            "2024-01-01",
+            bad.events,
+            verify=lambda existing: verify_includes_collected(bad, existing),
+        )
+    except CsvValidationError:
+        pass
+    else:  # pragma: no cover
+        raise AssertionError("verification should fail")
+
+    assert [dict(r) for r in store.events(run)] == events_before
+    assert [dict(r) for r in store.backtest_results(run)] == results_before
+    assert statuses(store, run)["2024-01-01"] == STATUS_BLOCKED
+
+
+# ---------------------------------------------------------------------------
+# Flask flows for the station table / back-test
+# ---------------------------------------------------------------------------
+
+
+def station_upload(client, run_id, content, filename="station.csv"):
+    return client.post(
+        f"/runs/{run_id}/station-table",
+        data={"csv": (io.BytesIO(content.encode("utf-8")), filename)},
+        content_type="multipart/form-data",
+        follow_redirects=True,
+    )
+
+
+def test_web_backtest_entry_and_saved_results(tmp_path):
+    events = [ev(f"E{d}0", f"2024-01-0{d}") for d in range(1, 5)]
+    client, _ = make_client(tmp_path, events)
+    client.post("/runs", data={"start_date": "2024-01-01", "end_date": "2024-01-04"})
+    client.post("/runs/1/collect")
+
+    page = client.get("/runs/1").get_data(as_text=True)
+    assert "台站震级校正回测" in page
+    assert "/runs/1/station-table" in page
+
+    content = "station,day,event_id,magnitude\n"
+    for d in range(1, 5):
+        content += f"S1,2024-01-0{d},E{d}0,3.5\n"
+    resp = station_upload(client, 1, content)
+    assert "整份替换" in resp.get_data(as_text=True)
+
+    page = client.get("/runs/1").get_data(as_text=True)
+    assert "样本充足" in page
+    assert "校正前 MAE" in page and "校正后 MAE" in page
+    assert "0.500" in page  # bias / before-MAE
+    assert "0.000" in page  # after-MAE
+    assert "S1" in page
+
+
+def test_web_backtest_insufficient_sample_display(tmp_path):
+    events = [ev(f"E{d}0", f"2024-01-0{d}") for d in range(1, 5)]
+    client, _ = make_client(tmp_path, events)
+    client.post("/runs", data={"start_date": "2024-01-01", "end_date": "2024-01-04"})
+    client.post("/runs/1/collect")
+    content = (
+        "station,day,event_id,magnitude\n"
+        "S2,2024-01-01,E10,3.2\n"
+        "S2,2024-01-02,E20,3.2\n"
+    )
+    station_upload(client, 1, content)
+    page = client.get("/runs/1").get_data(as_text=True)
+    assert "样本不足" in page
+    assert "配对不足 3 个" in page
+
+
+def test_web_invalid_station_csv_changes_nothing(tmp_path):
+    events = [ev("E10", "2024-01-01"), ev("E20", "2024-01-02")]
+    client, app = make_client(tmp_path, events)
+    store = app.extensions["store"]
+    client.post("/runs", data={"start_date": "2024-01-01", "end_date": "2024-01-02"})
+    client.post("/runs/1/collect")
+
+    bad = (
+        "station,day,event_id,magnitude\n"
+        "S1,2024-01-01,E10,3.5\n"
+        "S1,2024-01-01,E10,3.6\n"
+        "S1,2024-03-01,E99,1.0\n"
+    )
+    resp = station_upload(client, 1, bad)
+    assert "校验失败" in resp.get_data(as_text=True)
+    assert store.station_observations(1) == []
+    assert store.backtest_results(1) == []
+
+    # Missing file is rejected as well.
+    resp = client.post("/runs/1/station-table", data={}, follow_redirects=True)
+    assert "请选择" in resp.get_data(as_text=True)
+
+
+def test_web_swap_computes_while_collection_lands_and_stale_swap_is_rejected(tmp_path):
+    # Day 1 collects cleanly; day 2 has a full page and starts blocked so a
+    # backfill can complete it while a swap is mid-computation.
+    events = [ev("A1", "2024-01-01")]
+    events += [ev(f"X{i:02d}", "2024-01-02", i % 24, i) for i in range(23)]
+    path = write_catalog(tmp_path, events)
+    app = create_app(
+        database=str(tmp_path / "web.db"),
+        source=MockCatalogSource(path),
+        testing=True,
+    )
+    client = app.test_client()
+    store = app.extensions["store"]
+    client.post("/runs", data={"start_date": "2024-01-01", "end_date": "2024-01-02"})
+    client.post("/runs/1/collect")
+    assert statuses(store, 1)["2024-01-02"] == STATUS_BLOCKED
+
+    content = "station,day,event_id,magnitude\nS1,2024-01-01,A1,3.5\n"
+    for i in range(23):
+        content += f"S1,2024-01-02,X{i:02d},3.5\n"
+    parsed = parse_station_csv(content.encode(), "2024-01-01", "2024-01-02")
+
+    real_preview = store.preview_backtest
+    snapshot = {"inside": False}
+
+    def slow_preview(run_id, observations):
+        snapshot["inside"] = True
+        # While the swap computes, a backfill completes another day.
+        rows = "event_id,utc_time,magnitude\n"
+        for i in range(23):
+            rows += f"X{i:02d},2024-01-02T{i % 24:02d}:{i:02d}:00Z,3.0\n"
+        day_csv = parse_csv(rows.encode(), "2024-01-02")
+        store.backfill_day(
+            1,
+            "2024-01-02",
+            day_csv.events,
+            verify=lambda existing: verify_includes_collected(day_csv, existing),
+        )
+        assert store.is_ready(1)  # collection landed while swap still in flight
+        return real_preview(run_id, observations)
+
+    store.preview_backtest = slow_preview
+    try:
+        resp = station_upload(client, 1, content)
+    finally:
+        store.preview_backtest = real_preview
+    assert snapshot["inside"]
+    page = resp.get_data(as_text=True)
+    assert "本次换表未生效" in page
+
+    # Nothing from the rejected swap persisted; the backfill itself stayed.
+    assert store.station_observations(1) == []
+    assert store.backtest_results(1) == []
+    assert statuses(store, 1)["2024-01-02"] == STATUS_COMPLETE
+
+    # Retrying with the current catalog activates the table and covers the day
+    # that had completed before the successful swap.  Day 1 has 23 other-day
+    # pairs (sufficient); day 2 only has the single day-1 pair (insufficient).
+    signature = store.completed_signature(1)
+    precomputed = real_preview(1, parsed.observations)
+    store.activate_station_table(1, parsed.observations, signature, precomputed=precomputed)
+    rows = {r["day"]: r for r in store.backtest_results(1)}
+    assert set(rows) == {"2024-01-01", "2024-01-02"}
+    assert rows["2024-01-01"]["sufficient"] == 1
+    assert rows["2024-01-01"]["reference_count"] == 23
+    assert rows["2024-01-02"]["sufficient"] == 0
+    assert rows["2024-01-02"]["reference_count"] == 1
+
+
+def test_web_write_error_rolls_the_whole_swap_back(tmp_path):
+    events = [ev(f"E{d}0", f"2024-01-0{d}") for d in range(1, 5)]
+    client, app = make_client(tmp_path, events)
+    store = app.extensions["store"]
+    client.post("/runs", data={"start_date": "2024-01-01", "end_date": "2024-01-04"})
+    client.post("/runs/1/collect")
+
+    content = "station,day,event_id,magnitude\n"
+    for d in range(1, 5):
+        content += f"S1,2024-01-0{d},E{d}0,3.5\n"
+    station_upload(client, 1, content)
+    before = [dict(r) for r in store.station_observations(1)]
+    assert before
+
+    def broken_activate(run_id, observations, expected_signature, precomputed=()):
+        raise RuntimeError("disk on fire")
+
+    store.activate_station_table = broken_activate
+    resp = station_upload(client, 1, content)
+    assert "写入失败" in resp.get_data(as_text=True)
+    assert [dict(r) for r in store.station_observations(1)] == before
+    assert len(store.backtest_results(1)) == 4
